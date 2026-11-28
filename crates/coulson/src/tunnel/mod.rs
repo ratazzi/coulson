@@ -1,3 +1,4 @@
+pub mod cf_login;
 pub mod edge;
 pub mod named;
 pub mod proxy;

@@ -227,59 +227,6 @@ pub async fn find_zone_id(api_token: &str, domain: &str) -> anyhow::Result<Strin
         .ok_or_else(|| anyhow::anyhow!("no zone found matching domain: {domain}"))
 }
 
-/// Create a CNAME DNS record pointing `name` to `{tunnel_id}.cfargotunnel.com`.
-/// Returns the DNS record ID.
-pub async fn create_dns_cname(
-    api_token: &str,
-    zone_id: &str,
-    name: &str,
-    tunnel_id: &str,
-) -> anyhow::Result<String> {
-    #[derive(Debug, Deserialize)]
-    struct DnsRecord {
-        id: String,
-    }
-
-    let client = reqwest::Client::new();
-    let url = format!("{CF_API_BASE}/zones/{zone_id}/dns_records");
-    let content = format!("{tunnel_id}.cfargotunnel.com");
-
-    let resp = client
-        .post(&url)
-        .header("Authorization", format!("Bearer {api_token}"))
-        .header("Content-Type", "application/json")
-        .json(&serde_json::json!({
-            "type": "CNAME",
-            "name": name,
-            "content": content,
-            "proxied": true,
-        }))
-        .send()
-        .await
-        .context("failed to contact CF DNS API")?;
-
-    let status = resp.status();
-    let body: CfApiResponse<DnsRecord> = resp
-        .json()
-        .await
-        .context("failed to parse CF DNS create response")?;
-
-    if !body.success || body.result.is_none() {
-        let msg = if body.errors.is_empty() {
-            format!("CF API returned {status}")
-        } else {
-            cf_error_message(&body.errors)
-        };
-        anyhow::bail!("failed to create DNS CNAME: {msg}");
-    }
-
-    let record_id = body
-        .result
-        .ok_or_else(|| anyhow::anyhow!("CF API returned success but no result body"))?
-        .id;
-    Ok(record_id)
-}
-
 /// Delete a DNS record by zone_id and record_id.
 pub async fn delete_dns_record(
     api_token: &str,

@@ -1,6 +1,5 @@
 use thiserror::Error;
 
-use crate::credentials;
 use crate::domain::{AppSpec, DomainName, TunnelMode};
 use crate::hooks::{HookContext, HookEvent};
 use crate::runtime;
@@ -742,6 +741,7 @@ pub fn set_default_app(state: &SharedState, app_name: Option<&str>) -> Result<()
 
 // -- Tunnel Mode --
 
+#[derive(Debug)]
 pub struct TunnelModeResult {
     pub tunnel_mode: TunnelMode,
     pub tunnel_url: Option<String>,
@@ -757,8 +757,10 @@ pub async fn app_set_tunnel_mode(
     new_mode: TunnelMode,
     tunnel_domain_param: Option<&str>,
     tunnel_token_param: Option<&str>,
-    auto_dns: bool,
 ) -> Result<TunnelModeResult, ServiceError> {
+    // Serialize with destroy/forget and other mode changes of this app, and
+    // read the app only once holding the lock.
+    let _guard = crate::cloudflare::lock_app(state, app_id).await;
     let app = app_get_by_id(state, app_id)?;
     let old_mode = &app.tunnel_mode;
 
@@ -787,28 +789,48 @@ pub async fn app_set_tunnel_mode(
                 "app_tunnel_domain is required for named tunnel mode".to_string(),
             ));
         }
-        // Validate credentials availability before committing to teardown
-        let has_decoded_token = tunnel_token_param
-            .filter(|s| !s.trim().is_empty())
-            .and_then(|t| tunnel::decode_tunnel_token(t).ok())
-            .is_some();
+        // Validate credentials availability before committing to teardown.
+        // A token that was given but does not decode is an error, never a
+        // reason to fall back to creating a tunnel through the API.
+        let decoded_tunnel_id = match tunnel_token_param.filter(|s| !s.trim().is_empty()) {
+            Some(t) => Some(
+                tunnel::decode_tunnel_token(t)
+                    .map_err(|e| ServiceError::InvalidParams(format!("invalid tunnel token: {e}")))?
+                    .tunnel_id,
+            ),
+            None => None,
+        };
+        let has_decoded_token = decoded_tunnel_id.is_some();
+
+        // An app keeps one named tunnel: moving it to another tunnel or
+        // hostname goes through destroy, or the old one would be orphaned.
+        if let Some(current_id) = &app.app_tunnel_id {
+            let switches_tunnel = decoded_tunnel_id
+                .as_ref()
+                .is_some_and(|new_id| new_id != current_id);
+            let switches_domain = tunnel_domain_param
+                .filter(|s| !s.trim().is_empty())
+                .is_some_and(|d| Some(d) != app.app_tunnel_domain.as_deref());
+            if switches_tunnel || switches_domain {
+                return Err(ServiceError::InvalidParams(format!(
+                    "app already has tunnel {current_id} on {}; run `coulson tunnel destroy {}` first",
+                    app.app_tunnel_domain.as_deref().unwrap_or("?"),
+                    app.name
+                )));
+            }
+        }
+
         let has_saved_creds = app
             .app_tunnel_creds
             .as_ref()
             .and_then(|c| serde_json::from_str::<tunnel::TunnelCredentials>(c).ok())
             .is_some();
-        let has_cf_config = {
-            let token =
-                credentials::get_api_token().map_err(|e| ServiceError::Internal(e.to_string()))?;
-            let account = state
-                .store
-                .get_setting("cf.account_id")
-                .map_err(|e| ServiceError::Internal(e.to_string()))?;
-            token.is_some() && account.is_some()
-        };
+        let has_cf_config = !has_decoded_token
+            && !has_saved_creds
+            && crate::cloudflare::auth(state).await?.is_some();
         if !has_decoded_token && !has_saved_creds && !has_cf_config {
             return Err(ServiceError::InvalidParams(
-                "named tunnel requires a valid token, saved credentials, or CF API configuration"
+                "a named tunnel needs a tunnel token, or sign in first with `coulson tunnel login`"
                     .to_string(),
             ));
         }
@@ -916,7 +938,7 @@ pub async fn app_set_tunnel_mode(
                                 app_id,
                                 app.app_tunnel_id.as_deref(),
                                 Some(&tunnel_domain),
-                                None,
+                                app.app_tunnel_dns_id.as_deref(),
                                 app.app_tunnel_creds.as_deref(),
                                 TunnelMode::Named,
                             );
@@ -947,6 +969,10 @@ pub async fn app_set_tunnel_mode(
                 // Token-based connect
                 if let Some(credentials) = decoded_token {
                     let tunnel_id = credentials.tunnel_id.clone();
+                    // Re-supplying the token of the app's current tunnel keeps
+                    // its DNS record and origin; any other tunnel is an import.
+                    let same_tunnel = app.app_tunnel_id.as_deref() == Some(tunnel_id.as_str());
+                    let dns_id = app.app_tunnel_dns_id.as_deref().filter(|_| same_tunnel);
                     match tunnel::start_app_named_tunnel(
                         state.app_tunnels.clone(),
                         app_id,
@@ -965,11 +991,19 @@ pub async fn app_set_tunnel_mode(
                                     app_id,
                                     Some(&tunnel_id),
                                     Some(&tunnel_domain),
-                                    None,
+                                    dns_id,
                                     Some(&creds_json),
                                     TunnelMode::Named,
                                 )
                                 .map_err(|e| ServiceError::Internal(e.to_string()))?;
+                            if !same_tunnel {
+                                crate::cloudflare::set_origin(
+                                    state,
+                                    &crate::cloudflare::app_origin_key(app_id),
+                                    crate::cloudflare::TunnelOrigin::Imported,
+                                    &tunnel_id,
+                                );
+                            }
                             let _ = state.reload_routes();
                             let tunnel_url = format!("https://{tunnel_domain}");
                             fire_tunnel_hook(
@@ -994,77 +1028,37 @@ pub async fn app_set_tunnel_mode(
                     }
                 }
 
-                // API-based: create tunnel via CF API (token from keychain)
-                let api_token = credentials::get_api_token()
-                    .map_err(|e| ServiceError::Internal(e.to_string()))?
-                    .ok_or_else(|| {
-                        ServiceError::InvalidParams(
-                            "CF credentials not configured, run tunnel.configure first".to_string(),
-                        )
-                    })?;
-                let account_id = match state
-                    .store
-                    .get_setting("cf.account_id")
-                    .map_err(|e| ServiceError::Internal(e.to_string()))?
-                {
-                    Some(id) => id,
-                    None => tunnel::named::resolve_account_id(&api_token)
-                        .await
-                        .map_err(|e| {
-                            ServiceError::InvalidParams(format!(
-                                "cf.account_id not configured, auto-detect failed: {e}"
-                            ))
-                        })?,
-                };
-
-                let tunnel_name = format!("coulson-{app_id}");
+                // Create the tunnel with the signed-in Cloudflare account and
+                // route the hostname to it.
+                let auth = crate::cloudflare::require_auth(state).await?;
+                let zone_id = crate::cloudflare::zone_for(&auth, &tunnel_domain).await?;
+                let tunnel_name = format!("coulson-{}", tunnel_domain.replace('.', "-"));
                 let (credentials, tunnel_id) =
-                    tunnel::named::create_named_tunnel(&api_token, &account_id, &tunnel_name)
+                    tunnel::named::create_named_tunnel(&auth.token, &auth.account_id, &tunnel_name)
                         .await
                         .map_err(|e| ServiceError::Internal(e.to_string()))?;
-
-                let mut dns_record_id: Option<String> = None;
-                let mut zone_id_used: Option<String> = None;
-                if auto_dns {
-                    match tunnel::named::find_zone_id(&api_token, &tunnel_domain).await {
-                        Ok(zid) => {
-                            zone_id_used = Some(zid.clone());
-                            match tunnel::named::create_dns_cname(
-                                &api_token,
-                                &zid,
-                                &tunnel_domain,
-                                &tunnel_id,
-                            )
-                            .await
-                            {
-                                Ok(rid) => dns_record_id = Some(rid),
-                                Err(e) => {
-                                    let _ = tunnel::named::delete_named_tunnel(
-                                        &api_token,
-                                        &account_id,
-                                        &tunnel_id,
-                                    )
-                                    .await;
-                                    return Err(ServiceError::Internal(format!(
-                                        "failed to create DNS CNAME: {e}"
-                                    )));
-                                }
-                            }
-                        }
-                        Err(e) => {
-                            let _ = tunnel::named::delete_named_tunnel(
-                                &api_token,
-                                &account_id,
-                                &tunnel_id,
-                            )
-                            .await;
-                            return Err(ServiceError::Internal(format!(
-                                "failed to find zone for domain: {e}"
-                            )));
-                        }
-                    }
+                let cleanup = || async {
+                    let _ = crate::cloudflare::delete_tunnel_dns(
+                        &auth,
+                        &zone_id,
+                        &tunnel_domain,
+                        &tunnel_id,
+                    )
+                    .await;
+                    let _ = tunnel::named::delete_named_tunnel(
+                        &auth.token,
+                        &auth.account_id,
+                        &tunnel_id,
+                    )
+                    .await;
+                };
+                if let Err(e) =
+                    crate::cloudflare::route_hostname(&auth, &zone_id, &tunnel_id, &tunnel_domain)
+                        .await
+                {
+                    cleanup().await;
+                    return Err(e);
                 }
-
                 if let Err(e) = tunnel::start_app_named_tunnel(
                     state.app_tunnels.clone(),
                     app_id,
@@ -1074,11 +1068,7 @@ pub async fn app_set_tunnel_mode(
                 )
                 .await
                 {
-                    if let (Some(rid), Some(zid)) = (&dns_record_id, &zone_id_used) {
-                        let _ = tunnel::named::delete_dns_record(&api_token, zid, rid).await;
-                    }
-                    let _ = tunnel::named::delete_named_tunnel(&api_token, &account_id, &tunnel_id)
-                        .await;
+                    cleanup().await;
                     return Err(ServiceError::Internal(e.to_string()));
                 }
 
@@ -1090,11 +1080,17 @@ pub async fn app_set_tunnel_mode(
                         app_id,
                         Some(&tunnel_id),
                         Some(&tunnel_domain),
-                        dns_record_id.as_deref(),
+                        None,
                         Some(&creds_json),
                         TunnelMode::Named,
                     )
                     .map_err(|e| ServiceError::Internal(e.to_string()))?;
+                crate::cloudflare::set_origin(
+                    state,
+                    &crate::cloudflare::app_origin_key(app_id),
+                    crate::cloudflare::TunnelOrigin::Created,
+                    &tunnel_id,
+                );
                 let _ = state.reload_routes();
                 let tunnel_url = format!("https://{tunnel_domain}");
                 fire_tunnel_hook(HookEvent::TunnelStart, &app, state, Some(&tunnel_url));
@@ -1103,7 +1099,7 @@ pub async fn app_set_tunnel_mode(
                     tunnel_url: None,
                     tunnel_id: Some(tunnel_id),
                     tunnel_domain: Some(tunnel_domain),
-                    dns_record_id,
+                    dns_record_id: None,
                     reconnected: false,
                 });
             }

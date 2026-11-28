@@ -7,7 +7,7 @@ use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
 use tokio::net::{UnixListener, UnixStream};
 use tracing::{debug, error, info, warn};
 
-use crate::credentials;
+use crate::cloudflare;
 use crate::domain::TunnelMode;
 use crate::service;
 use crate::service::ServiceError;
@@ -133,9 +133,16 @@ struct NamedTunnelSetupParams {
 }
 
 #[derive(Debug, Deserialize)]
-struct NamedTunnelTeardownParams {
+struct NamedTunnelImportParams {
+    token: String,
+    domain: String,
+}
+
+#[derive(Debug, Deserialize)]
+struct CfLoginTokenParams {
+    api_token: String,
     #[serde(default)]
-    api_token: Option<String>,
+    account_id: Option<String>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -174,8 +181,6 @@ struct UpdateSettingsParams {
     tunnel_mode: Option<TunnelMode>,
     app_tunnel_domain: Option<String>,
     app_tunnel_token: Option<String>,
-    #[serde(default)]
-    app_tunnel_auto_dns: Option<bool>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -287,21 +292,6 @@ macro_rules! find_app {
         match $state.store.get_by_id($app_id) {
             Ok(Some(app)) => app,
             Ok(None) => return render_err($req.request_id, ControlError::NotFound),
-            Err(e) => return internal_error($req.request_id, e.to_string()),
-        }
-    };
-}
-
-macro_rules! require_setting {
-    ($state:expr, $req:ident, $key:expr, $msg:expr) => {
-        match $state.store.get_setting($key) {
-            Ok(Some(v)) => v,
-            Ok(None) => {
-                return render_err(
-                    $req.request_id,
-                    ControlError::InvalidParams($msg.to_string()),
-                );
-            }
             Err(e) => return internal_error($req.request_id, e.to_string()),
         }
     };
@@ -482,7 +472,6 @@ async fn dispatch_request(req: RequestEnvelope, state: &SharedState) -> Response
                     new_mode,
                     params.app_tunnel_domain.as_deref(),
                     params.app_tunnel_token.as_deref(),
-                    params.app_tunnel_auto_dns.unwrap_or(false),
                 )
                 .await
                 {
@@ -654,15 +643,8 @@ async fn dispatch_request(req: RequestEnvelope, state: &SharedState) -> Response
             .map_err(ControlError::from),
         "tunnel.start" => {
             let params: AppIdParams = parse_params!(req);
-            match service::app_set_tunnel_mode(
-                state,
-                params.app_id,
-                TunnelMode::Quick,
-                None,
-                None,
-                false,
-            )
-            .await
+            match service::app_set_tunnel_mode(state, params.app_id, TunnelMode::Quick, None, None)
+                .await
             {
                 Ok(result) => {
                     let hostname = result
@@ -677,7 +659,7 @@ async fn dispatch_request(req: RequestEnvelope, state: &SharedState) -> Response
         }
         "tunnel.stop" => {
             let params: AppIdParams = parse_params!(req);
-            service::app_set_tunnel_mode(state, params.app_id, TunnelMode::None, None, None, false)
+            service::app_set_tunnel_mode(state, params.app_id, TunnelMode::None, None, None)
                 .await
                 .map(|_| json!({ "stopped": true }))
                 .map_err(ControlError::from)
@@ -686,390 +668,110 @@ async fn dispatch_request(req: RequestEnvelope, state: &SharedState) -> Response
             let tunnels = tunnel::tunnel_status(&state.tunnels);
             Ok(json!({ "tunnels": tunnels }))
         }
-        "named_tunnel.setup" => {
+        // Global tunnel. `*.create`/`*.import`/`*.destroy`/`*.forget` carry the
+        // origin rules (only coulson-created tunnels are deleted on
+        // Cloudflare); a daemon that predates them rejects these names
+        // instead of applying older rules. Older names stay as aliases.
+        "named_tunnel.create" | "named_tunnel.setup" => {
             let params: NamedTunnelSetupParams = parse_params!(req);
-
             if let Err(msg) = validate_tunnel_domain(&params.domain) {
                 return render_err(req.request_id, ControlError::InvalidParams(msg));
             }
-
-            // Idempotent: if already set up, return current tunnel info
-            if state.named_tunnel.lock().is_some() {
-                let tunnel_id = state
-                    .store
-                    .get_setting("named_tunnel.credentials")
-                    .ok()
-                    .flatten()
-                    .and_then(|s| {
-                        serde_json::from_str::<tunnel::TunnelCredentials>(&s)
-                            .ok()
-                            .map(|c| c.tunnel_id)
-                    })
-                    .unwrap_or_default();
-                let domain = state
-                    .store
-                    .get_setting("named_tunnel.domain")
-                    .ok()
-                    .flatten()
-                    .unwrap_or_default();
-                let cname_target = format!("{tunnel_id}.cfargotunnel.com");
-                return ok_response(
-                    req.request_id,
-                    json!({
-                        "tunnel_id": tunnel_id,
-                        "cname_target": cname_target,
-                        "domain": domain,
-                        "already_setup": true,
-                    }),
-                );
-            }
-
-            // Resolve api_token: param → keychain
-            let api_token = match params.api_token {
-                Some(ref t) if !t.trim().is_empty() => t.clone(),
-                _ => match credentials::get_api_token() {
-                    Ok(Some(t)) => t,
+            // Older clients pass an API token; use it only when there is no
+            // access yet, so it never replaces a browser sign-in.
+            if let Some(token) = params.api_token.as_deref().filter(|t| !t.trim().is_empty()) {
+                match cloudflare::auth(state).await {
+                    Ok(Some(_)) => {}
                     Ok(None) => {
-                        return render_err(
-                            req.request_id,
-                            ControlError::InvalidParams(
-                                "api_token required (not found in keychain)".to_string(),
-                            ),
-                        );
-                    }
-                    Err(e) => return internal_error(req.request_id, e.to_string()),
-                },
-            };
-
-            // Resolve account_id: param → saved setting → CF API
-            let account_id = match params.account_id {
-                Some(ref a) if !a.trim().is_empty() => a.clone(),
-                _ => match state.store.get_setting("named_tunnel.account_id") {
-                    Ok(Some(a)) => a,
-                    Ok(None) => {
-                        // Auto-resolve from API token
-                        match tunnel::named::resolve_account_id(&api_token).await {
-                            Ok(id) => id,
-                            Err(e) => {
-                                return render_err(
-                                    req.request_id,
-                                    ControlError::InvalidParams(format!(
-                                        "account_id not found, auto-detect failed: {e}"
-                                    )),
-                                );
-                            }
-                        }
-                    }
-                    Err(e) => return internal_error(req.request_id, e.to_string()),
-                },
-            };
-
-            let tunnel_name = params
-                .tunnel_name
-                .unwrap_or_else(|| format!("coulson-{}", params.domain));
-
-            let (credentials, tunnel_id) =
-                match tunnel::named::create_named_tunnel(&api_token, &account_id, &tunnel_name)
-                    .await
-                {
-                    Ok(v) => v,
-                    Err(e) => return internal_error(req.request_id, e.to_string()),
-                };
-
-            // Create wildcard CNAME: *.domain -> tunnel_id.cfargotunnel.com
-            let cname_name = format!("*.{}", params.domain);
-            let zone_id = match tunnel::named::find_zone_id(&api_token, &params.domain).await {
-                Ok(id) => id,
-                Err(e) => {
-                    let _ = tunnel::named::delete_named_tunnel(&api_token, &account_id, &tunnel_id)
-                        .await;
-                    return internal_error(
-                        req.request_id,
-                        format!("failed to find zone for {}: {e}", params.domain),
-                    );
-                }
-            };
-            let dns_record_id = match tunnel::named::create_dns_cname(
-                &api_token,
-                &zone_id,
-                &cname_name,
-                &tunnel_id,
-            )
-            .await
-            {
-                Ok(id) => id,
-                Err(e) => {
-                    let _ = tunnel::named::delete_named_tunnel(&api_token, &account_id, &tunnel_id)
-                        .await;
-                    return internal_error(
-                        req.request_id,
-                        format!("failed to create DNS CNAME: {e}"),
-                    );
-                }
-            };
-
-            // Save api_token to keychain on success
-            if let Err(e) = credentials::store_api_token(&api_token) {
-                tracing::warn!(error = %e, "failed to save api_token to keychain");
-            }
-
-            // Persist credentials, domain, account_id, zone_id, dns_record_id
-            let creds_json = match serde_json::to_string(&credentials) {
-                Ok(v) => v,
-                Err(e) => return internal_error(req.request_id, e.to_string()),
-            };
-            if let Err(e) = state
-                .store
-                .set_setting("named_tunnel.credentials", &creds_json)
-            {
-                return internal_error(req.request_id, e.to_string());
-            }
-            if let Err(e) = state
-                .store
-                .set_setting("named_tunnel.domain", &params.domain)
-            {
-                return internal_error(req.request_id, e.to_string());
-            }
-            if let Err(e) = state
-                .store
-                .set_setting("named_tunnel.account_id", &account_id)
-            {
-                return internal_error(req.request_id, e.to_string());
-            }
-            if let Err(e) = state.store.set_setting("named_tunnel.zone_id", &zone_id) {
-                return internal_error(req.request_id, e.to_string());
-            }
-            if let Err(e) = state
-                .store
-                .set_setting("named_tunnel.dns_record_id", &dns_record_id)
-            {
-                return internal_error(req.request_id, e.to_string());
-            }
-
-            // Start the tunnel
-            let local_proxy_port = state.listen_http.port();
-            let local_suffix = state.domain_suffix.clone();
-            match tunnel::start_named_tunnel(
-                credentials,
-                params.domain.clone(),
-                local_suffix,
-                local_proxy_port,
-                tunnel::proxy::AppConfigSource::new(state.store.clone(), state.apps_root.clone()),
-                Some(state.share_signer.clone()),
-                state.tunnel_conns.clone(),
-            )
-            .await
-            {
-                Ok(handle) => {
-                    *state.named_tunnel.lock() = Some(handle);
-                }
-                Err(e) => return internal_error(req.request_id, e.to_string()),
-            }
-
-            let cname_target = format!("{tunnel_id}.cfargotunnel.com");
-            Ok(json!({
-                "tunnel_id": tunnel_id,
-                "cname_target": cname_target,
-                "domain": params.domain,
-            }))
-        }
-        "named_tunnel.teardown" => {
-            let params: NamedTunnelTeardownParams = parse_params!(req);
-
-            // Resolve api_token: param → keychain
-            let api_token = match params.api_token {
-                Some(ref t) if !t.trim().is_empty() => t.clone(),
-                _ => match credentials::get_api_token() {
-                    Ok(Some(t)) => t,
-                    Ok(None) => {
-                        return render_err(
-                            req.request_id,
-                            ControlError::InvalidParams(
-                                "api_token required (not found in keychain)".to_string(),
-                            ),
-                        );
-                    }
-                    Err(e) => return internal_error(req.request_id, e.to_string()),
-                },
-            };
-
-            // Disconnect if active (scope the lock to avoid holding across await)
-            let active_handle = state.named_tunnel.lock().take();
-            if let Some(handle) = active_handle {
-                handle.task.abort();
-                info!("named tunnel disconnected for teardown");
-
-                let account_id = match state.store.get_setting("named_tunnel.account_id") {
-                    Ok(Some(v)) => v,
-                    _ => {
-                        return render_err(
-                            req.request_id,
-                            ControlError::Internal("account_id not found in settings".to_string()),
-                        );
-                    }
-                };
-
-                if let Err(e) = tunnel::named::delete_named_tunnel(
-                    &api_token,
-                    &account_id,
-                    &handle.credentials.tunnel_id,
-                )
-                .await
-                {
-                    return internal_error(req.request_id, e.to_string());
-                }
-            } else {
-                // Try to delete from stored credentials even if not connected
-                let creds_json = state.store.get_setting("named_tunnel.credentials");
-                let account_id = state.store.get_setting("named_tunnel.account_id");
-                if let (Ok(Some(creds_str)), Ok(Some(acct))) = (creds_json, account_id) {
-                    if let Ok(creds) = serde_json::from_str::<tunnel::TunnelCredentials>(&creds_str)
-                    {
-                        if let Err(e) =
-                            tunnel::named::delete_named_tunnel(&api_token, &acct, &creds.tunnel_id)
-                                .await
+                        if let Err(e) = cloudflare::login_with_api_token(
+                            state,
+                            token,
+                            params.account_id.as_deref(),
+                        )
+                        .await
                         {
-                            return internal_error(req.request_id, e.to_string());
+                            return render_err(req.request_id, ControlError::from(e));
                         }
                     }
+                    Err(e) => return render_err(req.request_id, ControlError::from(e)),
                 }
             }
-
-            // Delete DNS CNAME record (404 is handled as Ok by delete_dns_record)
-            if let (Ok(Some(zone_id)), Ok(Some(record_id))) = (
-                state.store.get_setting("named_tunnel.zone_id"),
-                state.store.get_setting("named_tunnel.dns_record_id"),
-            ) {
-                if let Err(e) =
-                    tunnel::named::delete_dns_record(&api_token, &zone_id, &record_id).await
-                {
-                    return internal_error(req.request_id, e.to_string());
-                }
-            }
-
-            // Clear stored credentials (best-effort during teardown)
-            for key in [
-                "named_tunnel.credentials",
-                "named_tunnel.domain",
-                "named_tunnel.account_id",
-                "named_tunnel.zone_id",
-                "named_tunnel.dns_record_id",
-            ] {
-                if let Err(e) = state.store.delete_setting(key) {
-                    tracing::warn!(error = %e, key, "failed to delete setting during teardown");
-                }
-            }
-
-            Ok(json!({ "torn_down": true }))
-        }
-        "named_tunnel.connect" => {
-            // Idempotent: if already connected, return current state
+            match cloudflare::global_create(state, &params.domain, params.tunnel_name.as_deref())
+                .await
             {
-                let guard = state.named_tunnel.lock();
-                if guard.is_some() {
-                    let domain = state
-                        .store
-                        .get_setting("named_tunnel.domain")
-                        .ok()
-                        .flatten()
-                        .unwrap_or_default();
-                    return ok_response(
-                        req.request_id,
-                        json!({ "connected": true, "domain": domain, "already_connected": true }),
-                    );
-                }
-            }
-
-            let params: NamedTunnelConnectParams = parse_params!(req);
-
-            // If token+domain provided, decode and persist before connecting
-            if let (Some(token), Some(domain)) = (&params.token, &params.domain) {
-                if token.trim().is_empty() {
-                    return render_err(
-                        req.request_id,
-                        ControlError::InvalidParams("token must not be empty".to_string()),
-                    );
-                }
-                if let Err(msg) = validate_tunnel_domain(domain) {
-                    return render_err(req.request_id, ControlError::InvalidParams(msg));
-                }
-                let credentials = match tunnel::decode_tunnel_token(token) {
-                    Ok(v) => v,
-                    Err(e) => return internal_error(req.request_id, e.to_string()),
-                };
-                let creds_json = match serde_json::to_string(&credentials) {
-                    Ok(v) => v,
-                    Err(e) => return internal_error(req.request_id, e.to_string()),
-                };
-                if let Err(e) = state
-                    .store
-                    .set_setting("named_tunnel.credentials", &creds_json)
-                {
-                    return internal_error(req.request_id, e.to_string());
-                }
-                if let Err(e) = state.store.set_setting("named_tunnel.domain", domain) {
-                    return internal_error(req.request_id, e.to_string());
-                }
-            }
-
-            // Load credentials from settings
-            let creds_str = match state.store.get_setting("named_tunnel.credentials") {
-                Ok(Some(v)) => v,
-                Ok(None) => {
-                    return render_err(
-                        req.request_id,
-                        ControlError::InvalidParams(
-                            "no saved credentials, provide token+domain or run named_tunnel.setup first".to_string(),
-                        ),
-                    );
-                }
-                Err(e) => return internal_error(req.request_id, e.to_string()),
-            };
-            let tunnel_domain = match state.store.get_setting("named_tunnel.domain") {
-                Ok(Some(v)) => v,
-                Ok(None) => {
-                    return render_err(
-                        req.request_id,
-                        ControlError::InvalidParams("no saved tunnel domain".to_string()),
-                    );
-                }
-                Err(e) => return internal_error(req.request_id, e.to_string()),
-            };
-            let credentials: tunnel::TunnelCredentials = match serde_json::from_str(&creds_str) {
-                Ok(v) => v,
-                Err(e) => return internal_error(req.request_id, e.to_string()),
-            };
-
-            let local_proxy_port = state.listen_http.port();
-            let local_suffix = state.domain_suffix.clone();
-            match tunnel::start_named_tunnel(
-                credentials,
-                tunnel_domain.clone(),
-                local_suffix,
-                local_proxy_port,
-                tunnel::proxy::AppConfigSource::new(state.store.clone(), state.apps_root.clone()),
-                Some(state.share_signer.clone()),
-                state.tunnel_conns.clone(),
-            )
-            .await
-            {
-                Ok(handle) => {
-                    *state.named_tunnel.lock() = Some(handle);
-                    Ok(json!({ "connected": true, "domain": tunnel_domain }))
-                }
-                Err(e) => return internal_error(req.request_id, e.to_string()),
+                Ok(t) => Ok(json!({
+                    "tunnel_id": t.tunnel_id,
+                    "cname_target": format!("{}.cfargotunnel.com", t.tunnel_id),
+                    "domain": t.domain,
+                    "already_setup": t.already_configured,
+                })),
+                Err(e) => Err(ControlError::from(e)),
             }
         }
-        "named_tunnel.disconnect" => match state.named_tunnel.lock().take() {
-            Some(handle) => {
-                handle.task.abort();
-                state.tunnel_conns.write().clear();
-                info!("named tunnel disconnected");
-                Ok(json!({ "disconnected": true }))
+        "named_tunnel.import" => {
+            let params: NamedTunnelImportParams = parse_params!(req);
+            if let Err(msg) = validate_tunnel_domain(&params.domain) {
+                return render_err(req.request_id, ControlError::InvalidParams(msg));
             }
-            // Idempotent: already disconnected
-            None => Ok(json!({ "disconnected": false })),
+            match cloudflare::global_import(state, &params.token, &params.domain).await {
+                Ok(t) => Ok(json!({
+                    "tunnel_id": t.tunnel_id,
+                    "domain": t.domain,
+                    "already_configured": t.already_configured,
+                })),
+                Err(e) => Err(ControlError::from(e)),
+            }
+        }
+        "named_tunnel.destroy" | "named_tunnel.teardown" => {
+            match cloudflare::global_destroy(state).await {
+                Ok(out) => Ok(out.to_json()),
+                Err(e) => Err(ControlError::from(e)),
+            }
+        }
+        "named_tunnel.forget" => match cloudflare::global_forget(state).await {
+            Ok(out) => Ok(out.to_json()),
+            Err(e) => Err(ControlError::from(e)),
         },
+        // Used by the menu bar app: connect with a token imports it (same
+        // rules as `named_tunnel.import`), without one it reconnects.
+        "named_tunnel.connect" => {
+            let params: NamedTunnelConnectParams = parse_params!(req);
+            let result = match (
+                params.token.as_deref().filter(|t| !t.trim().is_empty()),
+                params.domain.as_deref(),
+            ) {
+                (Some(token), Some(domain)) => {
+                    if let Err(msg) = validate_tunnel_domain(domain) {
+                        return render_err(req.request_id, ControlError::InvalidParams(msg));
+                    }
+                    cloudflare::global_import(state, token, domain)
+                        .await
+                        .map(|t| t.domain)
+                }
+                _ => {
+                    let _guard = cloudflare::lock_global(state).await;
+                    cloudflare::connect_saved_global(state).await
+                }
+            };
+            match result {
+                Ok(domain) => Ok(json!({ "connected": true, "domain": domain })),
+                Err(e) => Err(ControlError::from(e)),
+            }
+        }
+        "named_tunnel.disconnect" => {
+            let _guard = cloudflare::lock_global(state).await;
+            match state.named_tunnel.lock().take() {
+                Some(handle) => {
+                    handle.task.abort();
+                    state.tunnel_conns.write().clear();
+                    info!("named tunnel disconnected");
+                    Ok(json!({ "disconnected": true }))
+                }
+                None => Err(ControlError::InvalidParams(
+                    "named tunnel is not running".to_string(),
+                )),
+            }
+        }
         "named_tunnel.status" => {
             let guard = state.named_tunnel.lock();
             if let Some(handle) = guard.as_ref() {
@@ -1134,143 +836,80 @@ async fn dispatch_request(req: RequestEnvelope, state: &SharedState) -> Response
                     ),
                 );
             }
-            if let Err(e) = credentials::store_api_token(&params.api_token) {
-                return internal_error(req.request_id, e.to_string());
+            match cloudflare::login_with_api_token(
+                state,
+                params.api_token.trim(),
+                Some(&params.account_id),
+            )
+            .await
+            {
+                Ok(()) => Ok(json!({ "configured": true })),
+                Err(e) => Err(ControlError::from(e)),
             }
-            if let Err(e) = state.store.set_setting("cf.account_id", &params.account_id) {
-                return internal_error(req.request_id, e.to_string());
+        }
+        "tunnel.configure_status" => match cloudflare::status(state) {
+            Ok(st) => Ok(json!({ "configured": st["signed_in"] })),
+            Err(e) => Err(ControlError::from(e)),
+        },
+        "cloudflare.status" => cloudflare::status(state).map_err(ControlError::from),
+        "cloudflare.login" => {
+            let url = cloudflare::login_start(state);
+            Ok(json!({ "login_url": url }))
+        }
+        "cloudflare.login_token" => {
+            let params: CfLoginTokenParams = parse_params!(req);
+            match cloudflare::login_with_api_token(
+                state,
+                params.api_token.trim(),
+                params.account_id.as_deref(),
+            )
+            .await
+            {
+                Ok(()) => cloudflare::status(state).map_err(ControlError::from),
+                Err(e) => Err(ControlError::from(e)),
             }
-            Ok(json!({ "configured": true }))
         }
-        "tunnel.configure_status" => {
-            let has_token = matches!(credentials::get_api_token(), Ok(Some(_)));
-            let has_account = matches!(state.store.get_setting("cf.account_id"), Ok(Some(_)));
-            Ok(json!({ "configured": has_token && has_account }))
-        }
-        "tunnel.app_setup" => {
+        "cloudflare.logout" => match cloudflare::logout(state) {
+            Ok(()) => Ok(json!({ "signed_in": false })),
+            Err(e) => Err(ControlError::from(e)),
+        },
+        // Per-app named tunnel. `tunnel.app_named` creates one with the
+        // signed-in account or imports a tunnel token; `app_setup` is its
+        // older alias. Destroy/forget follow the global tunnel's rules.
+        "tunnel.app_named" | "tunnel.app_setup" => {
             let params: AppTunnelSetupParams = parse_params!(req);
-
             if let Err(msg) = validate_tunnel_domain(&params.domain) {
                 return render_err(req.request_id, ControlError::InvalidParams(msg));
             }
-
-            // Check if app already has a tunnel
-            let app = find_app!(state, req, params.app_id);
-            if app.app_tunnel_id.is_some() {
-                return render_err(
-                    req.request_id,
-                    ControlError::InvalidParams(
-                        "app already has a tunnel configured, teardown first".to_string(),
-                    ),
-                );
-            }
-
             match service::app_set_tunnel_mode(
                 state,
                 params.app_id,
                 TunnelMode::Named,
                 Some(&params.domain),
                 params.token.as_deref(),
-                false,
             )
             .await
             {
-                Ok(result) => {
-                    let cname_target = result
-                        .tunnel_id
-                        .as_deref()
-                        .map(|tid| format!("{tid}.cfargotunnel.com"));
-                    Ok(json!({
-                        "tunnel_id": result.tunnel_id,
-                        "domain": result.tunnel_domain,
-                        "cname_target": cname_target,
-                        "dns_record_id": result.dns_record_id,
-                    }))
-                }
+                Ok(result) => Ok(json!({
+                    "tunnel_id": result.tunnel_id,
+                    "domain": result.tunnel_domain,
+                    "reconnected": result.reconnected,
+                })),
                 Err(e) => Err(ControlError::from(e)),
             }
         }
-        "tunnel.app_teardown" => {
+        "tunnel.app_destroy" | "tunnel.app_teardown" => {
             let params: AppIdParams = parse_params!(req);
-
-            // Read CF credentials (api_token from keychain)
-            let api_token = match credentials::get_api_token() {
-                Ok(Some(t)) => t,
-                Ok(None) => {
-                    return render_err(
-                        req.request_id,
-                        ControlError::InvalidParams(
-                            "CF credentials not configured (no api_token in keychain)".to_string(),
-                        ),
-                    );
-                }
-                Err(e) => return internal_error(req.request_id, e.to_string()),
-            };
-            let account_id =
-                require_setting!(state, req, "cf.account_id", "cf.account_id not configured");
-
-            // Get app info
-            let app = find_app!(state, req, params.app_id);
-
-            let tunnel_id = match &app.app_tunnel_id {
-                Some(id) => id.clone(),
-                None => {
-                    return render_err(
-                        req.request_id,
-                        ControlError::InvalidParams("app has no tunnel configured".to_string()),
-                    );
-                }
-            };
-
-            // Stop running tunnel connection (ignore if not running)
-            let _ = tunnel::stop_app_named_tunnel(&state.app_tunnels, params.app_id);
-
-            let mut warnings: Vec<String> = Vec::new();
-
-            // Delete DNS record if auto-created
-            if let Some(dns_id) = &app.app_tunnel_dns_id {
-                if let Some(domain) = &app.app_tunnel_domain {
-                    match tunnel::named::find_zone_id(&api_token, domain).await {
-                        Ok(zone_id) => {
-                            if let Err(e) =
-                                tunnel::named::delete_dns_record(&api_token, &zone_id, dns_id).await
-                            {
-                                error!(error = %e, "failed to delete DNS record, continuing teardown");
-                                warnings.push(format!("DNS record deletion failed: {e}"));
-                            }
-                        }
-                        Err(e) => {
-                            error!(error = %e, "failed to find zone for DNS cleanup, continuing teardown");
-                            warnings.push(format!("DNS zone lookup failed: {e}"));
-                        }
-                    }
-                }
+            match cloudflare::app_destroy(state, params.app_id).await {
+                Ok(out) => Ok(out.to_json()),
+                Err(e) => Err(ControlError::from(e)),
             }
-
-            // Delete CF tunnel
-            if let Err(e) =
-                tunnel::named::delete_named_tunnel(&api_token, &account_id, &tunnel_id).await
-            {
-                error!(error = %e, "failed to delete CF tunnel, continuing teardown");
-                warnings.push(format!("CF tunnel deletion failed: {e}"));
-            }
-
-            // Clear tunnel fields in DB (atomic: tunnel fields + mode in one update)
-            if let Err(e) = state.store.set_app_tunnel_state(
-                params.app_id,
-                None,
-                None,
-                None,
-                None,
-                TunnelMode::None,
-            ) {
-                return internal_error(req.request_id, e.to_string());
-            }
-
-            if warnings.is_empty() {
-                Ok(json!({ "torn_down": true }))
-            } else {
-                Ok(json!({ "torn_down": true, "partial": true, "warnings": warnings }))
+        }
+        "tunnel.app_forget" => {
+            let params: AppIdParams = parse_params!(req);
+            match cloudflare::app_forget(state, params.app_id).await {
+                Ok(out) => Ok(out.to_json()),
+                Err(e) => Err(ControlError::from(e)),
             }
         }
         "tunnel.app_status" => {
