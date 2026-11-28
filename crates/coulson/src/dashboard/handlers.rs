@@ -1065,7 +1065,6 @@ pub async fn action_set_tunnel_mode(
         new_mode,
         form.app_tunnel_domain.as_deref(),
         form.app_tunnel_token.as_deref(),
-        false,
     )
     .await
     {

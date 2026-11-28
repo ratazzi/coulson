@@ -451,14 +451,16 @@ Priority: defaults < config file < environment variables.
 
 | Command | What it does |
 |---|---|
-| `coulson tunnel status` | Show tunnel status |
-| `coulson tunnel start [name] [--mode quick\|global\|named]` | Activate a tunnel for an app |
+| `coulson tunnel status` | Show Cloudflare sign-in and tunnel status |
+| `coulson tunnel login [--token <api-token>]` | Sign in to Cloudflare in the browser and pick your domain (or use an API token, also read from `CLOUDFLARE_API_TOKEN`) |
+| `coulson tunnel logout` | Sign out of Cloudflare; running tunnels keep running |
+| `coulson tunnel start [name] [--mode quick\|global\|named]` | Activate a tunnel for an app (quick needs no account or domain) |
+| `coulson tunnel start [name] --domain <host> [--token <t>]` | Give an app its own tunnel at `<host>`, e.g. `api.example.com`: created and routed automatically, or imported with a tunnel token |
 | `coulson tunnel stop [name]` | Deactivate a tunnel (keeps config) |
-| `coulson tunnel setup --domain <d> [--tunnel-name <n>] [--api-token <t>] [--account-id <id>]` | Create a global named tunnel via the Cloudflare API |
-| `coulson tunnel teardown [--api-token <t>]` | Delete the global named tunnel |
-| `coulson tunnel connect [--token <t>] [--domain <d>]` / `disconnect` | Connect / disconnect the global named tunnel |
-| `coulson tunnel app-setup <name> --domain <d> [--token <t>]` / `app-teardown <name>` | Per-app named tunnel |
-| `coulson tunnel login <token>` / `logout` | Save / remove a Cloudflare API token in the keychain |
+| `coulson tunnel init [--domain <d>] [--tunnel-name <n>] [--token <t>]` | Set up the global tunnel serving every app at `<app>.<d>`; asks for the domain and tunnel name when run interactively |
+| `coulson tunnel destroy [name] [--local-only]` | Destroy the global tunnel, or an app's own tunnel when `name` is given |
+
+Tunnels coulson created are deleted on Cloudflare by `destroy`, DNS record first; if a step fails, the local record is kept so `destroy` can simply be retried. Tunnels imported with `--token` belong to you and are only forgotten locally, as is any tunnel with `--local-only`. Signing in through the browser covers the one domain you pick; hostnames must be under it.
 
 ## Behavior & Failure Modes
 

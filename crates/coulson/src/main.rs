@@ -1,5 +1,6 @@
 mod app_status;
 mod certs;
+mod cloudflare;
 mod config;
 mod control;
 mod credentials;
@@ -151,6 +152,12 @@ pub struct SharedState {
     /// Serializes apps-root scans (manual RPC scan vs fs-watcher scan): the
     /// scan's store upserts + prune + hook-map swap must not interleave.
     pub scan_mutex: Arc<Mutex<()>>,
+    /// Serializes tunnel changes per app (held across Cloudflare calls).
+    pub app_tunnel_locks: Arc<Mutex<HashMap<i64, Arc<tokio::sync::Mutex<()>>>>>,
+    /// Serializes changes to the global named tunnel.
+    pub global_tunnel_lock: Arc<tokio::sync::Mutex<()>>,
+    /// Browser sign-in to Cloudflare in progress, if any.
+    pub cf_login: Arc<Mutex<Option<cloudflare::LoginSession>>>,
 }
 
 impl SharedState {
@@ -454,66 +461,52 @@ enum TunnelCommands {
         /// Tunnel mode: quick, global, or named
         #[arg(long)]
         mode: Option<String>,
+        /// Give the app its own tunnel at this hostname, e.g. api.example.com
+        /// (implies --mode named)
+        #[arg(long, value_parser = clap::builder::NonEmptyStringValueParser::new())]
+        domain: Option<String>,
+        /// Tunnel token of an existing tunnel for --domain (otherwise one is
+        /// created with your Cloudflare sign-in)
+        #[arg(long, requires = "domain", value_parser = clap::builder::NonEmptyStringValueParser::new())]
+        token: Option<String>,
     },
     /// Deactivate tunnel for an app (preserves config)
     Stop {
         /// App name or domain (omit to match CWD)
         name: Option<String>,
     },
-    /// Connect global named tunnel
-    Connect {
-        /// Tunnel token (from Cloudflare dashboard)
-        #[arg(long)]
+    /// Sign in to Cloudflare in the browser (or with an API token)
+    Login {
+        /// Use a Cloudflare API token instead of the browser (also read from
+        /// CLOUDFLARE_API_TOKEN); needs Account > Cloudflare Tunnel > Edit and
+        /// Zone > DNS > Edit
+        #[arg(long, value_parser = clap::builder::NonEmptyStringValueParser::new())]
         token: Option<String>,
-        /// Tunnel domain
-        #[arg(long)]
-        domain: Option<String>,
-    },
-    /// Disconnect global named tunnel
-    Disconnect,
-    /// Create a global named tunnel via Cloudflare API
-    Setup {
-        /// Tunnel domain
-        #[arg(long)]
-        domain: String,
-        /// Tunnel name (defaults to coulson-<domain>)
-        #[arg(long)]
-        tunnel_name: Option<String>,
-        /// Cloudflare API token (saved to keychain after first use)
-        #[arg(long)]
-        api_token: Option<String>,
-        /// Cloudflare account ID (saved to DB after first use)
-        #[arg(long)]
+        /// Cloudflare account ID for --token (defaults to the token's account)
+        #[arg(long, requires = "token")]
         account_id: Option<String>,
     },
-    /// Delete the global named tunnel via Cloudflare API
-    Teardown {
-        /// Cloudflare API token (reads from keychain if omitted)
-        #[arg(long)]
-        api_token: Option<String>,
-    },
-    /// Save a Cloudflare API token to keychain
-    Login {
-        /// API token (Account > Cloudflare Tunnel > Edit, Zone > DNS > Edit)
-        token: String,
-    },
-    /// Remove saved CF API token from keychain
+    /// Sign out of Cloudflare (running tunnels keep running)
     Logout,
-    /// Connect a per-app named tunnel using a Cloudflare tunnel token
-    AppSetup {
-        /// App name or domain
-        name: String,
-        /// Tunnel domain
-        #[arg(long)]
-        domain: String,
-        /// Cloudflare tunnel token (from dashboard or `cloudflared tunnel token`)
-        #[arg(long)]
+    /// Set up the global tunnel serving every app at <app>.<domain>
+    Init {
+        /// Domain apps are served under (asked interactively when omitted)
+        #[arg(long, value_parser = clap::builder::NonEmptyStringValueParser::new())]
+        domain: Option<String>,
+        /// Use an existing tunnel from its tunnel token instead of creating one
+        #[arg(long, value_parser = clap::builder::NonEmptyStringValueParser::new())]
         token: Option<String>,
+        /// Name for the created tunnel (asked interactively when omitted)
+        #[arg(long, conflicts_with = "token")]
+        tunnel_name: Option<String>,
     },
-    /// Disconnect a per-app named tunnel
-    AppTeardown {
-        /// App name or domain
-        name: String,
+    /// Destroy a named tunnel: the global one, or the app's own when APP is given
+    Destroy {
+        /// App name or domain (omit for the global tunnel)
+        name: Option<String>,
+        /// Only forget the tunnel locally; never touch Cloudflare
+        #[arg(long)]
+        local_only: bool,
     },
 }
 
@@ -603,6 +596,9 @@ fn build_state(cfg: &CoulsonConfig) -> anyhow::Result<SharedState> {
             std::time::Instant::now(),
         ))),
         scan_mutex: Arc::new(Mutex::new(())),
+        app_tunnel_locks: Arc::new(Mutex::new(HashMap::new())),
+        global_tunnel_lock: Arc::new(tokio::sync::Mutex::new(())),
+        cf_login: Arc::new(Mutex::new(None)),
     })
 }
 
@@ -3065,9 +3061,7 @@ fn run_share(cfg: CoulsonConfig, name: String, expires: String) -> anyhow::Resul
         .get("tunnel_domain")
         .and_then(|v| v.as_str())
         .ok_or_else(|| {
-            anyhow::anyhow!(
-                "no named tunnel running. Start one first with `coulson tunnel connect`"
-            )
+            anyhow::anyhow!("no named tunnel running. Set one up first with `coulson tunnel init`")
         })?
         .to_string();
 
@@ -3103,26 +3097,160 @@ fn run_unshare(cfg: CoulsonConfig, name: String) -> anyhow::Result<()> {
     Ok(())
 }
 
-fn run_tunnel_login(token: &str) -> anyhow::Result<()> {
-    let handle = tokio::runtime::Handle::current();
-    let body: serde_json::Value = tokio::task::block_in_place(|| {
-        handle.block_on(async {
-            let client = reqwest::Client::new();
-            let resp = client
-                .get("https://api.cloudflare.com/client/v4/user/tokens/verify")
-                .header("Authorization", format!("Bearer {token}"))
-                .send()
-                .await?;
-            resp.json().await.map_err(anyhow::Error::from)
-        })
-    })?;
-    if body.get("success").and_then(|v| v.as_bool()) != Some(true) {
-        bail!("token verification failed: {body}");
+const CF_API_TOKEN_ENV: &str = "CLOUDFLARE_API_TOKEN";
+
+fn stdin_is_terminal() -> bool {
+    std::io::IsTerminal::is_terminal(&std::io::stdin())
+}
+
+/// Ask a question on the terminal; empty input takes `default`.
+fn prompt(question: &str, default: &str) -> anyhow::Result<String> {
+    use std::io::Write;
+    if default.is_empty() {
+        eprint!("{question}: ");
+    } else {
+        eprint!("{question} [{default}]: ");
+    }
+    std::io::stderr().flush()?;
+    let mut line = String::new();
+    std::io::stdin().read_line(&mut line)?;
+    let line = line.trim();
+    Ok(if line.is_empty() { default } else { line }.to_string())
+}
+
+fn confirm(question: &str) -> anyhow::Result<bool> {
+    let answer = prompt(&format!("{question} (Y/n)"), "")?;
+    Ok(!answer.eq_ignore_ascii_case("n") && !answer.eq_ignore_ascii_case("no"))
+}
+
+fn open_in_browser(url: &str) {
+    let opener = if cfg!(target_os = "macos") {
+        "open"
+    } else {
+        "xdg-open"
+    };
+    let _ = std::process::Command::new(opener)
+        .arg(url)
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null())
+        .status();
+}
+
+/// Run a sign-in (browser, or API token from --token / CLOUDFLARE_API_TOKEN)
+/// and return the resulting `cloudflare.status`.
+fn cloudflare_login(
+    client: &RpcClient,
+    token: Option<String>,
+    account_id: Option<String>,
+) -> anyhow::Result<serde_json::Value> {
+    let token = token.or_else(|| {
+        std::env::var(CF_API_TOKEN_ENV)
+            .ok()
+            .filter(|t| !t.trim().is_empty())
+    });
+    if let Some(token) = token {
+        let mut params = serde_json::json!({ "api_token": token });
+        if let Some(a) = account_id {
+            params["account_id"] = serde_json::json!(a);
+        }
+        return client.call("cloudflare.login_token", params);
     }
 
-    credentials::store_api_token(token)?;
-    println!("{} API token verified and saved to keychain", "✓".green());
-    Ok(())
+    let started = client.call("cloudflare.login", serde_json::json!({}))?;
+    let url = started
+        .get("login_url")
+        .and_then(|v| v.as_str())
+        .unwrap_or_default()
+        .to_string();
+    eprintln!("Sign in to Cloudflare and choose your domain in the browser:");
+    eprintln!("  {}", url.cyan());
+    open_in_browser(&url);
+    eprintln!("{}", "waiting for sign-in ...".dimmed());
+    loop {
+        std::thread::sleep(std::time::Duration::from_secs(1));
+        let st = client.call("cloudflare.status", serde_json::json!({}))?;
+        if st.get("login_pending").and_then(|v| v.as_bool()) == Some(true) {
+            continue;
+        }
+        if let Some(err) = st.get("login_error").and_then(|v| v.as_str()) {
+            bail!("Cloudflare sign-in failed: {err}");
+        }
+        if st.get("signed_in").and_then(|v| v.as_bool()) == Some(true) {
+            return Ok(st);
+        }
+        bail!("Cloudflare sign-in did not complete");
+    }
+}
+
+fn print_cloudflare_status(st: &serde_json::Value) {
+    let signed_in = st.get("signed_in").and_then(|v| v.as_bool()) == Some(true);
+    if !signed_in {
+        println!(
+            "Cloudflare: {}",
+            "not signed in (coulson tunnel login)".dimmed()
+        );
+        return;
+    }
+    let how = match st.get("method").and_then(|v| v.as_str()) {
+        Some("api_token") => "API token",
+        _ => "browser",
+    };
+    match st.get("zone_name").and_then(|v| v.as_str()) {
+        Some(zone) => println!("Cloudflare: signed in to {} ({how})", zone.cyan()),
+        None => println!("Cloudflare: signed in ({how})"),
+    }
+}
+
+/// Make sure there is Cloudflare access, offering a sign-in when interactive.
+fn ensure_signed_in(client: &RpcClient) -> anyhow::Result<serde_json::Value> {
+    let st = client.call("cloudflare.status", serde_json::json!({}))?;
+    if st.get("signed_in").and_then(|v| v.as_bool()) == Some(true) {
+        return Ok(st);
+    }
+    if std::env::var(CF_API_TOKEN_ENV).is_ok() {
+        return cloudflare_login(client, None, None);
+    }
+    if !stdin_is_terminal() || !confirm("Not signed in to Cloudflare. Sign in now?")? {
+        bail!("not signed in to Cloudflare; run `coulson tunnel login`");
+    }
+    cloudflare_login(client, None, None)
+}
+
+fn default_tunnel_name() -> String {
+    let host = std::process::Command::new("hostname")
+        .arg("-s")
+        .output()
+        .ok()
+        .and_then(|o| String::from_utf8(o.stdout).ok())
+        .map(|h| h.trim().to_lowercase())
+        .filter(|h| !h.is_empty())
+        .unwrap_or_else(|| "local".to_string());
+    let slug: String = host
+        .chars()
+        .map(|c| if c.is_ascii_alphanumeric() { c } else { '-' })
+        .collect();
+    format!("coulson-{}", slug.trim_matches('-'))
+}
+
+fn print_teardown(subject: &str, result: &serde_json::Value) {
+    if result
+        .get("deleted_on_cloudflare")
+        .and_then(|v| v.as_bool())
+        == Some(true)
+    {
+        println!("{} {subject} destroyed on Cloudflare", "✓".green());
+    } else {
+        println!("{} {subject} forgotten locally", "✓".green());
+    }
+    for w in result
+        .get("warnings")
+        .and_then(|v| v.as_array())
+        .into_iter()
+        .flatten()
+        .filter_map(|w| w.as_str())
+    {
+        println!("  {} {w}", "!".yellow());
+    }
 }
 
 fn run_tunnel(cfg: CoulsonConfig, action: TunnelCommands) -> anyhow::Result<()> {
@@ -3130,6 +3258,10 @@ fn run_tunnel(cfg: CoulsonConfig, action: TunnelCommands) -> anyhow::Result<()> 
 
     match action {
         TunnelCommands::Status => {
+            if let Ok(st) = client.call("cloudflare.status", serde_json::json!({})) {
+                print_cloudflare_status(&st);
+                println!();
+            }
             // Build app info from app.list
             let apps: Vec<serde_json::Value> =
                 if let Ok(app_result) = client.call("app.list", serde_json::json!({})) {
@@ -3332,8 +3464,41 @@ fn run_tunnel(cfg: CoulsonConfig, action: TunnelCommands) -> anyhow::Result<()> 
 
             Ok(())
         }
-        TunnelCommands::Start { name, mode } => {
+        TunnelCommands::Start {
+            name,
+            mode,
+            domain,
+            token,
+        } => {
             let (bare_name, app_id) = resolve_app_id(&client, &cfg, name)?;
+
+            if let Some(domain) = domain {
+                if let Some(m) = mode.as_deref().filter(|m| *m != "named") {
+                    bail!(
+                        "--domain gives the app its own tunnel; it cannot be used with --mode {m}"
+                    );
+                }
+                if token.is_none() {
+                    ensure_signed_in(&client)?;
+                }
+                let mut params = serde_json::json!({ "app_id": app_id, "domain": domain });
+                if let Some(t) = &token {
+                    params["token"] = serde_json::json!(t);
+                }
+                let result = client.call("tunnel.app_named", params)?;
+                println!("{} tunnel started for {bare_name} (named)", "✓".green());
+                println!("  {}", format!("https://{domain}").cyan());
+                if token.is_some()
+                    && result.get("reconnected").and_then(|v| v.as_bool()) != Some(true)
+                {
+                    println!(
+                        "  {}",
+                        format!("route {domain} to this tunnel in the Cloudflare dashboard")
+                            .dimmed()
+                    );
+                }
+                return Ok(());
+            }
 
             let tunnel_mode: TunnelMode = match mode.as_deref() {
                 Some(m @ ("quick" | "global" | "named")) => m.parse().expect("validated mode"),
@@ -3419,121 +3584,124 @@ fn run_tunnel(cfg: CoulsonConfig, action: TunnelCommands) -> anyhow::Result<()> 
             println!("{} tunnel stopped for {bare_name}", "✓".green());
             Ok(())
         }
-        TunnelCommands::Connect { token, domain } => {
-            let mut params = serde_json::json!({});
-            if let Some(t) = &token {
-                params["token"] = serde_json::json!(t);
-            }
-            if let Some(d) = &domain {
-                params["domain"] = serde_json::json!(d);
-            }
-            let result = client.call("named_tunnel.connect", params)?;
-            let tunnel_domain = result.get("domain").and_then(|v| v.as_str()).unwrap_or("?");
-            println!("{} named tunnel connected", "✓".green());
-            println!("  domain: {}", tunnel_domain.cyan());
-            Ok(())
-        }
-        TunnelCommands::Disconnect => {
-            client.call("named_tunnel.disconnect", serde_json::json!({}))?;
-            println!("{} named tunnel disconnected", "✓".green());
-            Ok(())
-        }
-        TunnelCommands::Setup {
-            domain,
-            tunnel_name,
-            api_token,
-            account_id,
-        } => {
-            let token = match api_token {
-                Some(t) => t,
-                None => credentials::get_api_token()?
-                    .ok_or_else(|| anyhow::anyhow!("no saved API token, pass --api-token"))?,
-            };
-
-            let mut params = serde_json::json!({
-                "api_token": token,
-                "domain": domain,
-            });
-            if let Some(a) = &account_id {
-                params["account_id"] = serde_json::json!(a);
-            }
-            if let Some(n) = &tunnel_name {
-                params["tunnel_name"] = serde_json::json!(n);
-            }
-            let result = client.call("named_tunnel.setup", params)?;
-
-            // Save token to keychain on success
-            credentials::store_api_token(&token)?;
-
-            let tunnel_id = result
-                .get("tunnel_id")
-                .and_then(|v| v.as_str())
-                .unwrap_or("?");
-            let cname = result
-                .get("cname_target")
-                .and_then(|v| v.as_str())
-                .unwrap_or("?");
-            println!("{} global named tunnel created", "✓".green());
-            println!("  domain:  {}", domain.cyan());
-            println!("  tunnel:  {}", tunnel_id.dimmed());
-            println!("  CNAME:   *.{domain} -> {cname}");
-            Ok(())
-        }
-        TunnelCommands::Teardown { api_token } => {
-            let token = match api_token {
-                Some(t) => t,
-                None => credentials::get_api_token()?
-                    .ok_or_else(|| anyhow::anyhow!("no saved API token, pass --api-token"))?,
-            };
-            client.call(
-                "named_tunnel.teardown",
-                serde_json::json!({ "api_token": token }),
-            )?;
-            println!("{} global named tunnel destroyed", "✓".green());
-            Ok(())
-        }
-        TunnelCommands::Login { token } => {
-            run_tunnel_login(&token)?;
+        TunnelCommands::Login { token, account_id } => {
+            let st = cloudflare_login(&client, token, account_id)?;
+            print_cloudflare_status(&st);
             Ok(())
         }
         TunnelCommands::Logout => {
-            credentials::delete_api_token()?;
-            println!("{} CF API token removed from keychain", "✓".green());
+            client.call("cloudflare.logout", serde_json::json!({}))?;
+            println!("{} signed out of Cloudflare", "✓".green());
             Ok(())
         }
-        TunnelCommands::AppSetup {
-            name,
+        TunnelCommands::Init {
             domain,
             token,
+            tunnel_name,
         } => {
-            let (bare_name, app_id) = resolve_app_id(&client, &cfg, Some(name))?;
-            let mut params = serde_json::json!({
-                "app_id": app_id,
-                "domain": domain,
-            });
-            if let Some(t) = &token {
-                params["token"] = serde_json::json!(t);
-            }
-            let result = client.call("tunnel.app_setup", params)?;
-            let tunnel_id = result
-                .get("tunnel_id")
+            let interactive = stdin_is_terminal();
+            let status = if token.is_none() {
+                Some(ensure_signed_in(&client)?)
+            } else {
+                None
+            };
+            let zone = status
+                .as_ref()
+                .and_then(|s| s.get("zone_name"))
                 .and_then(|v| v.as_str())
-                .unwrap_or("?");
-            println!("{} per-app tunnel created for {bare_name}", "✓".green());
-            println!("  domain:  {}", domain.cyan());
-            println!("  tunnel:  {}", tunnel_id.dimmed());
-            if let Some(dns_id) = result.get("dns_record_id").and_then(|v| v.as_str()) {
-                println!("  DNS:     {}", dns_id.dimmed());
+                .map(str::to_string);
+
+            let domain = match domain {
+                Some(d) => d,
+                None if interactive => {
+                    let d = prompt(
+                        "Serve apps under which domain? (apps get <app>.<domain>)",
+                        zone.as_deref().unwrap_or(""),
+                    )?;
+                    if d.is_empty() {
+                        bail!("a domain is required");
+                    }
+                    d
+                }
+                None => bail!("--domain is required when not running interactively"),
+            };
+            if let Some(zone) = &zone {
+                if domain != *zone && domain.ends_with(&format!(".{zone}")) {
+                    eprintln!(
+                        "{} Cloudflare's free certificate covers *.{zone} only; *.{domain} needs an advanced certificate",
+                        "!".yellow()
+                    );
+                }
             }
+
+            if let Some(token) = token {
+                client.call(
+                    "named_tunnel.import",
+                    serde_json::json!({ "token": token, "domain": domain }),
+                )?;
+                println!("{} global tunnel connected (imported)", "✓".green());
+                println!(
+                    "  {}",
+                    format!("route *.{domain} to this tunnel in the Cloudflare dashboard").dimmed()
+                );
+                return Ok(());
+            }
+
+            let tunnel_name = match tunnel_name {
+                Some(n) => n,
+                None if interactive => prompt("Tunnel name", &default_tunnel_name())?,
+                None => default_tunnel_name(),
+            };
+            eprintln!("{}", "creating tunnel and routing DNS ...".dimmed());
+            let result = client.call(
+                "named_tunnel.create",
+                serde_json::json!({ "domain": domain, "tunnel_name": tunnel_name }),
+            )?;
+            if result.get("already_setup").and_then(|v| v.as_bool()) == Some(true) {
+                println!(
+                    "{} global tunnel already set up for {}",
+                    "✓".green(),
+                    domain.cyan()
+                );
+            } else {
+                println!(
+                    "{} global tunnel {} created",
+                    "✓".green(),
+                    tunnel_name.cyan()
+                );
+                println!("  routed *.{domain}");
+            }
+            println!(
+                "  apps: {}",
+                format!("coulson tunnel start <app> --mode global  ->  https://<app>.{domain}")
+                    .dimmed()
+            );
             Ok(())
         }
-        TunnelCommands::AppTeardown { name } => {
-            let (bare_name, app_id) = resolve_app_id(&client, &cfg, Some(name))?;
-            client.call(
-                "tunnel.app_teardown",
-                serde_json::json!({ "app_id": app_id }),
-            )?;
-            println!("{} per-app tunnel destroyed for {bare_name}", "✓".green());
+        TunnelCommands::Destroy { name, local_only } => {
+            // New RPC names: a daemon that predates the origin rules rejects
+            // them rather than deleting tunnels it did not create.
+            match name {
+                None => {
+                    let method = if local_only {
+                        "named_tunnel.forget"
+                    } else {
+                        "named_tunnel.destroy"
+                    };
+                    let result = client.call(method, serde_json::json!({}))?;
+                    print_teardown("global tunnel", &result);
+                }
+                Some(name) => {
+                    let (bare_name, app_id) = resolve_app_id(&client, &cfg, Some(name))?;
+                    let method = if local_only {
+                        "tunnel.app_forget"
+                    } else {
+                        "tunnel.app_destroy"
+                    };
+                    let result = client.call(method, serde_json::json!({ "app_id": app_id }))?;
+                    print_teardown(&format!("tunnel for {bare_name}"), &result);
+                }
+            }
             Ok(())
         }
     }

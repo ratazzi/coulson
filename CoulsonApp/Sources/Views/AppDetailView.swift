@@ -9,6 +9,8 @@ struct AppDetailView: View {
     @State private var customTunnelTokenInput = ""
     @State private var customTunnelDomainInput = ""
     @State private var showCustomForm = false
+    @State private var showCustomTokenField = false
+    @State private var showRemoveTunnelConfirm = false
 
     var body: some View {
         ScrollView {
@@ -62,6 +64,20 @@ struct AppDetailView: View {
             Button("OK") { vm.errorMessage = nil }
         } message: {
             Text(vm.errorMessage ?? "")
+        }
+        .confirmationDialog(
+            "Remove the tunnel for \(app.appTunnelDomain ?? app.domain)?",
+            isPresented: $showRemoveTunnelConfirm,
+            titleVisibility: .visible
+        ) {
+            Button("Remove Tunnel", role: .destructive) {
+                Task { await vm.destroyAppTunnel(app: app, localOnly: false) }
+            }
+            Button("Only Forget on This Mac") {
+                Task { await vm.destroyAppTunnel(app: app, localOnly: true) }
+            }
+        } message: {
+            Text("A tunnel Coulson created is deleted on Cloudflare together with its DNS record. A tunnel you imported with a token is only forgotten.")
         }
         .onChange(of: app.tunnelMode) { newMode in
             if newMode != "named" {
@@ -300,10 +316,32 @@ struct AppDetailView: View {
                     customTunnelForm
                 }
 
-                // Existing custom domain info
-                if !showCustomForm && app.tunnelMode == "named", let domain = app.appTunnelDomain {
+                // Existing custom hostname: shown whenever one is configured,
+                // also while the app uses another mode, so it can be removed.
+                if !showCustomForm, let domain = app.appTunnelDomain {
                     Divider().padding(.leading, 12)
-                    infoRow("Domain", domain)
+                    HStack {
+                        Text("Hostname")
+                            .font(.system(size: 13))
+                        Spacer()
+                        Text(domain)
+                            .font(.system(size: 12, design: .monospaced))
+                            .foregroundStyle(.secondary)
+                            .textSelection(.enabled)
+                        Button(role: .destructive) {
+                            showRemoveTunnelConfirm = true
+                        } label: {
+                            if vm.tunnelOperationInProgress {
+                                ProgressView().controlSize(.small)
+                            } else {
+                                Text("Remove…")
+                            }
+                        }
+                        .controlSize(.small)
+                        .disabled(vm.tunnelOperationInProgress)
+                    }
+                    .padding(.horizontal, 12)
+                    .padding(.vertical, 6)
                 }
             }
             .background(.quaternary.opacity(0.3))
@@ -336,8 +374,13 @@ struct AppDetailView: View {
             Picker("", selection: Binding(
                 get: { pickerSelection },
                 set: { mode in
-                    if mode == "named" {
+                    if mode == "named" && app.appTunnelDomain != nil {
+                        // Already configured: reconnect it.
+                        showCustomForm = false
+                        Task { await vm.updateApp(app: app, params: ["tunnel_mode": mode]) }
+                    } else if mode == "named" {
                         showCustomForm = true
+                        showCustomTokenField = !vm.cfSignedIn
                         customTunnelTokenInput = ""
                         customTunnelDomainInput = ""
                     } else {
@@ -361,44 +404,76 @@ struct AppDetailView: View {
 
     private var customTunnelForm: some View {
         VStack(alignment: .leading, spacing: 8) {
-            Text("Token")
+            Text("Hostname")
                 .font(.system(size: 12, weight: .medium))
                 .foregroundStyle(.secondary)
-            SecureField("eyJh...  (from CF tunnel install command)", text: $customTunnelTokenInput)
-                .textFieldStyle(.roundedBorder)
-                .font(.system(size: 12, design: .monospaced))
-
-            Text("Domain")
-                .font(.system(size: 12, weight: .medium))
-                .foregroundStyle(.secondary)
-            TextField("myapp.example.com", text: $customTunnelDomainInput)
+            TextField(hostnamePlaceholder, text: $customTunnelDomainInput)
                 .textFieldStyle(.roundedBorder)
                 .font(.system(size: 12))
+
+            if vm.cfSignedIn {
+                Text("Coulson creates a tunnel for this app and routes the hostname to it.")
+                    .font(.system(size: 11))
+                    .foregroundStyle(.secondary)
+                Toggle("Use an existing tunnel token instead", isOn: $showCustomTokenField)
+                    .font(.system(size: 12))
+                    .toggleStyle(.checkbox)
+            } else {
+                Text("Sign in to Cloudflare in Settings to create the tunnel automatically, or use a tunnel token.")
+                    .font(.system(size: 11))
+                    .foregroundStyle(.secondary)
+            }
+
+            if showCustomTokenField {
+                Text("Tunnel Token")
+                    .font(.system(size: 12, weight: .medium))
+                    .foregroundStyle(.secondary)
+                SecureField("eyJh...  (from CF tunnel install command)", text: $customTunnelTokenInput)
+                    .textFieldStyle(.roundedBorder)
+                    .font(.system(size: 12, design: .monospaced))
+            }
 
             HStack {
                 Button("Cancel") {
                     showCustomForm = false
                 }
                 .controlSize(.small)
-                Button("Connect") {
-                    let token = customTunnelTokenInput.trimmingCharacters(in: .whitespaces)
-                    let domain = customTunnelDomainInput.trimmingCharacters(in: .whitespaces)
-                    guard !token.isEmpty, !domain.isEmpty else { return }
+                Button {
+                    let token = showCustomTokenField
+                        ? customTunnelTokenInput.trimmingCharacters(in: .whitespacesAndNewlines)
+                        : ""
+                    let hostname = customTunnelDomainInput.trimmingCharacters(in: .whitespaces)
                     Task {
-                        await vm.updateApp(app: app, params: [
-                            "tunnel_mode": "named",
-                            "app_tunnel_domain": domain,
-                            "app_tunnel_token": token,
-                        ])
-                        showCustomForm = false
+                        if await vm.setAppHostname(app: app, hostname: hostname, token: token) {
+                            showCustomForm = false
+                        }
+                    }
+                } label: {
+                    HStack(spacing: 4) {
+                        if vm.tunnelOperationInProgress {
+                            ProgressView().controlSize(.small)
+                        }
+                        Text(showCustomTokenField ? "Connect" : "Create")
                     }
                 }
                 .controlSize(.small)
-                .disabled(customTunnelTokenInput.isEmpty || customTunnelDomainInput.isEmpty)
+                .disabled(!customFormReady || vm.tunnelOperationInProgress)
             }
         }
         .padding(.horizontal, 12)
         .padding(.vertical, 8)
+    }
+
+    private var hostnamePlaceholder: String {
+        "\(app.name).\(vm.cfZoneName ?? "example.com")"
+    }
+
+    private var customFormReady: Bool {
+        let hasHostname = !customTunnelDomainInput.trimmingCharacters(in: .whitespaces).isEmpty
+        if showCustomTokenField {
+            return hasHostname && !customTunnelTokenInput.isEmpty
+        }
+        return hasHostname && vm.cfSignedIn
     }
 
     // MARK: - Warnings
