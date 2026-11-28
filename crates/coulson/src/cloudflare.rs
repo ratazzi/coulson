@@ -175,11 +175,46 @@ pub async fn route_hostname(
 ) -> Result<(), ServiceError> {
     let (status, body) = cf_login::route_dns(&auth.token, zone_id, tunnel_id, hostname).await?;
     if !status.is_success() || body.get("success").and_then(|v| v.as_bool()) == Some(false) {
-        return Err(internal(format!(
-            "failed to route {hostname} to the tunnel ({status}): {body}"
-        )));
+        return Err(route_error(hostname, status, &body));
     }
     Ok(())
+}
+
+/// Cloudflare error code for "an A, AAAA or CNAME record with that host
+/// already exists".
+const CF_RECORD_EXISTS: i64 = 1003;
+
+fn route_error(
+    hostname: &str,
+    status: reqwest::StatusCode,
+    body: &serde_json::Value,
+) -> ServiceError {
+    let errors = body
+        .get("errors")
+        .and_then(|v| v.as_array())
+        .map(Vec::as_slice)
+        .unwrap_or_default();
+    if errors
+        .iter()
+        .any(|e| e.get("code").and_then(|c| c.as_i64()) == Some(CF_RECORD_EXISTS))
+    {
+        return ServiceError::InvalidParams(format!(
+            "{hostname} already has a DNS record on Cloudflare. \
+             Delete it in the Cloudflare dashboard (DNS > Records), then try again."
+        ));
+    }
+    let messages: Vec<&str> = errors
+        .iter()
+        .filter_map(|e| e.get("message").and_then(|m| m.as_str()))
+        .collect();
+    let detail = if messages.is_empty() {
+        body.to_string()
+    } else {
+        messages.join("; ")
+    };
+    internal(format!(
+        "failed to route {hostname} to the tunnel ({status}): {detail}"
+    ))
 }
 
 /// Delete the DNS records for `hostname` that point at this tunnel. Records
@@ -833,6 +868,23 @@ mod tests {
             ..imported
         };
         assert_eq!(legacy_origin(&created), TunnelOrigin::Created);
+    }
+
+    #[test]
+    fn route_error_explains_existing_record_and_hides_raw_json() {
+        let conflict = json!({
+            "errors": [{"code": 1003, "message": "Failed to create record *.example.com"}],
+            "success": false,
+        });
+        let e = route_error("*.example.com", reqwest::StatusCode::CONFLICT, &conflict);
+        let ServiceError::InvalidParams(msg) = e else {
+            panic!("expected InvalidParams, got {e:?}");
+        };
+        assert!(msg.starts_with("*.example.com already has a DNS record"));
+
+        let other = json!({"errors": [{"code": 10000, "message": "Authentication error"}]});
+        let msg = route_error("a.example.com", reqwest::StatusCode::FORBIDDEN, &other).to_string();
+        assert!(msg.ends_with(": Authentication error"), "{msg}");
     }
 
     #[tokio::test(flavor = "multi_thread")]
