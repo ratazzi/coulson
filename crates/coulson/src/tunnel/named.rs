@@ -130,13 +130,17 @@ pub async fn create_named_tunnel(
 }
 
 /// Delete a named Cloudflare Tunnel via the CF API.
+///
+/// `cascade=true` (as `cloudflared tunnel delete -f`) also drops connections
+/// the edge still holds after we disconnect; without it the API refuses with
+/// 1022 "This tunnel has active connections" for a few minutes.
 pub async fn delete_named_tunnel(
     api_token: &str,
     account_id: &str,
     tunnel_id: &str,
 ) -> anyhow::Result<()> {
     let client = reqwest::Client::new();
-    let url = format!("{CF_API_BASE}/accounts/{account_id}/cfd_tunnel/{tunnel_id}");
+    let url = format!("{CF_API_BASE}/accounts/{account_id}/cfd_tunnel/{tunnel_id}?cascade=true");
 
     let resp = client
         .delete(&url)
