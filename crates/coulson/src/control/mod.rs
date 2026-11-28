@@ -847,11 +847,11 @@ async fn dispatch_request(req: RequestEnvelope, state: &SharedState) -> Response
                 Err(e) => Err(ControlError::from(e)),
             }
         }
-        "tunnel.configure_status" => match cloudflare::status(state) {
+        "tunnel.configure_status" => match cloudflare::status(state).await {
             Ok(st) => Ok(json!({ "configured": st["signed_in"] })),
             Err(e) => Err(ControlError::from(e)),
         },
-        "cloudflare.status" => cloudflare::status(state).map_err(ControlError::from),
+        "cloudflare.status" => cloudflare::status(state).await.map_err(ControlError::from),
         "cloudflare.login" => {
             let url = cloudflare::login_start(state);
             Ok(json!({ "login_url": url }))
@@ -865,7 +865,7 @@ async fn dispatch_request(req: RequestEnvelope, state: &SharedState) -> Response
             )
             .await
             {
-                Ok(()) => cloudflare::status(state).map_err(ControlError::from),
+                Ok(()) => cloudflare::status(state).await.map_err(ControlError::from),
                 Err(e) => Err(ControlError::from(e)),
             }
         }

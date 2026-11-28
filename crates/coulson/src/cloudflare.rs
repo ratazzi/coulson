@@ -310,9 +310,16 @@ pub fn logout(state: &SharedState) -> Result<(), ServiceError> {
     Ok(())
 }
 
-/// Sign-in state without touching the network.
-pub fn status(state: &SharedState) -> Result<serde_json::Value, ServiceError> {
-    let method = if credentials::get_origin_cert().map_err(internal)?.is_some() {
+/// Sign-in state. Only touches the network to learn the zone name of a
+/// sign-in that has not recorded it yet (e.g. a fresh database).
+pub async fn status(state: &SharedState) -> Result<serde_json::Value, ServiceError> {
+    let has_cert = credentials::get_origin_cert().map_err(internal)?.is_some();
+    if has_cert && setting(state, ZONE_NAME).is_none() {
+        if let Err(e) = auth(state).await {
+            tracing::warn!(error = %e, "cannot read the signed-in Cloudflare zone");
+        }
+    }
+    let method = if has_cert {
         Some("browser")
     } else if credentials::get_api_token().map_err(internal)?.is_some() {
         Some("api_token")
