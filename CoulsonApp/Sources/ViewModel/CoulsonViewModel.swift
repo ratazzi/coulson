@@ -1,3 +1,4 @@
+import AppKit
 import Foundation
 import Network
 import SwiftUI
@@ -21,6 +22,16 @@ final class CoulsonViewModel: ObservableObject {
     @Published var globalTunnelCnameTarget: String?
     @Published var errorMessage: String?
     @Published var pendingDestination: String?
+
+    // Cloudflare sign-in (see `cloudflare.status`)
+    @Published var cfSignedIn = false
+    @Published var cfZoneName: String?
+    /// "browser" or "api_token"
+    @Published var cfMethod: String?
+    @Published var cfLoginPending = false
+    @Published var cfLoginError: String?
+    /// Set while a tunnel create/destroy runs, to disable the controls.
+    @Published var tunnelOperationInProgress = false
 
     let client: UDSControlClient
     let domainSuffix: String
@@ -195,7 +206,8 @@ final class CoulsonViewModel: ObservableObject {
         async let h: Void = refreshHealth()
         async let t: Void = refreshNamedTunnel()
         async let p: Void = refreshAppStatuses()
-        _ = await (a, w, h, t, p)
+        async let c: Void = refreshCloudflare()
+        _ = await (a, w, h, t, p, c)
     }
 
     func refreshApps() async {
@@ -296,6 +308,30 @@ final class CoulsonViewModel: ObservableObject {
         }
     }
 
+    /// Run an RPC off the main actor: tunnel operations wait on Cloudflare.
+    private func requestInBackground(_ method: String, _ params: [String: Any]) async throws -> [String: Any] {
+        let client = self.client
+        return try await Task.detached {
+            try client.request(method: method, params: params)
+        }.value
+    }
+
+    func refreshCloudflare() async {
+        do {
+            let st = try await requestInBackground("cloudflare.status", [:])
+            cfSignedIn = st["signed_in"] as? Bool ?? false
+            cfZoneName = st["zone_name"] as? String
+            cfMethod = st["method"] as? String
+            cfLoginPending = st["login_pending"] as? Bool ?? false
+            cfLoginError = st["login_error"] as? String
+        } catch {
+            cfSignedIn = false
+            cfZoneName = nil
+            cfMethod = nil
+            cfLoginPending = false
+        }
+    }
+
     // MARK: - Actions
 
     func setEnabled(app: AppRecord, enabled: Bool) async {
@@ -332,19 +368,6 @@ final class CoulsonViewModel: ObservableObject {
         }
     }
 
-    func connectGlobalTunnel(token: String, domain: String) async {
-        do {
-            _ = try client.request(method: "named_tunnel.connect", params: [
-                "token": token,
-                "domain": domain,
-            ])
-            await refreshNamedTunnel()
-        } catch {
-            errorMessage = error.localizedDescription
-            await refreshNamedTunnel()
-        }
-    }
-
     func disconnectGlobalTunnel() async {
         do {
             _ = try client.request(method: "named_tunnel.disconnect", params: [:])
@@ -363,6 +386,93 @@ final class CoulsonViewModel: ObservableObject {
             errorMessage = error.localizedDescription
             await refreshNamedTunnel()
         }
+    }
+
+    // MARK: - Cloudflare
+
+    /// Open the browser sign-in; `refreshCloudflare` picks up the result.
+    func signInToCloudflare() async {
+        do {
+            let result = try await requestInBackground("cloudflare.login", [:])
+            if let url = (result["login_url"] as? String).flatMap(URL.init(string:)) {
+                NSWorkspace.shared.open(url)
+            }
+            cfLoginPending = true
+            cfLoginError = nil
+        } catch {
+            errorMessage = error.localizedDescription
+        }
+    }
+
+    func signOutOfCloudflare() async {
+        do {
+            _ = try await requestInBackground("cloudflare.logout", [:])
+        } catch {
+            errorMessage = error.localizedDescription
+        }
+        await refreshCloudflare()
+    }
+
+    /// Run a tunnel create/destroy, reporting errors; returns the result.
+    @discardableResult
+    private func tunnelOperation(_ method: String, _ params: [String: Any]) async -> [String: Any]? {
+        tunnelOperationInProgress = true
+        defer { tunnelOperationInProgress = false }
+        do {
+            let result = try await requestInBackground(method, params)
+            await refreshAll()
+            return result
+        } catch {
+            errorMessage = error.localizedDescription
+            await refreshAll()
+            return nil
+        }
+    }
+
+    /// Surface teardown warnings (e.g. a tunnel left on Cloudflare).
+    private func reportTeardown(_ result: [String: Any]?) {
+        if let warnings = result?["warnings"] as? [String], !warnings.isEmpty {
+            errorMessage = warnings.joined(separator: "\n")
+        }
+    }
+
+    func createGlobalTunnel(domain: String, tunnelName: String) async {
+        await tunnelOperation("named_tunnel.create", ["domain": domain, "tunnel_name": tunnelName])
+    }
+
+    func importGlobalTunnel(token: String, domain: String) async {
+        await tunnelOperation("named_tunnel.import", ["token": token, "domain": domain])
+    }
+
+    func destroyGlobalTunnel(localOnly: Bool) async {
+        let result = await tunnelOperation(localOnly ? "named_tunnel.forget" : "named_tunnel.destroy", [:])
+        reportTeardown(result)
+    }
+
+    /// Give the app its own tunnel at `hostname`: created with the Cloudflare
+    /// sign-in, or imported when a tunnel token is given.
+    func setAppHostname(app: AppRecord, hostname: String, token: String?) async -> Bool {
+        var params: [String: Any] = ["app_id": app.id, "domain": hostname]
+        if let token, !token.isEmpty { params["token"] = token }
+        return await tunnelOperation("tunnel.app_named", params) != nil
+    }
+
+    func destroyAppTunnel(app: AppRecord, localOnly: Bool) async {
+        let result = await tunnelOperation(
+            localOnly ? "tunnel.app_forget" : "tunnel.app_destroy",
+            ["app_id": app.id]
+        )
+        reportTeardown(result)
+    }
+
+    /// Default name for a new tunnel: coulson-<this Mac>.
+    var defaultTunnelName: String {
+        let host = ProcessInfo.processInfo.hostName
+            .replacingOccurrences(of: ".local", with: "")
+            .lowercased()
+        let slug = String(host.map { $0.isLetter || $0.isNumber ? $0 : "-" })
+            .trimmingCharacters(in: CharacterSet(charactersIn: "-"))
+        return "coulson-\(slug.isEmpty ? "local" : slug)"
     }
 
     func createApp(params: [String: Any]) async -> Int? {
